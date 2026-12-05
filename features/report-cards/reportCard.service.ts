@@ -13,15 +13,14 @@ import {
   ReportCard,
   PromotionStatus,
   GradeLevel,
-  ExamType,
-  ECZGrade,
   AssessmentStatus,
   Role,
 } from "@/types/prisma-enums";
 import { summarizeAttendance } from "@/features/attendance/attendance-summary";
 import { ValidationError, NotFoundError, UnauthorizedError } from "@/lib/errors";
 import { requireMinimumRole, AuthContext } from "@/lib/auth/authorization";
-import { calculateECZGrade, resolveECZLevel } from "@/lib/grading/ecz-grading-system";
+import { resolveECZLevel } from "@/lib/grading/ecz-grading-system";
+import { computeSubjectMark, type ComputedSubjectMark } from "@/lib/grading/subject-marks";
 import {
   isPhysicsSubjectName,
   isChemistrySubjectName,
@@ -166,103 +165,24 @@ export class ReportCardService {
       },
     });
 
-    // Calculate subject marks
-    const subjectMarks = new Map<string, {
-      catMark: number | null;
-      midMark: number | null;
-      eotMark: number | null;
-      catAbsent: boolean;
-      midAbsent: boolean;
-      eotAbsent: boolean;
-      totalMark: number;
-      grade: ECZGrade;
-    }>();
+    // Calculate subject marks — shared with the grade-wide Ministry report
+    // (see lib/grading/subject-marks.ts) so the two never disagree.
+    // Grade name takes precedence so Form classes always use the 9-point
+    // Senior scale even if their enum is GRADE_8/9.
+    const gradeLevel = resolveECZLevel(classEntity.grade.level, classEntity.grade.name, classEntity.name);
+    const subjectMarks = new Map<string, ComputedSubjectMark>();
 
     for (const classSubject of classSubjects) {
       const subjectId = classSubject.subjectId;
-      const subjectAssessments = assessments.filter(
-        (a) => a.subjectId === subjectId
-      );
+      const subjectAssessments = assessments
+        .filter((a) => a.subjectId === subjectId)
+        .map((a) => ({
+          examType: a.examType,
+          totalMarks: a.totalMarks,
+          result: a.results[0] ?? null,
+        }));
 
-      let catMark: number | null = null;
-      let midMark: number | null = null;
-      let eotMark: number | null = null;
-      let catAbsent = false;
-      let midAbsent = false;
-      let eotAbsent = false;
-
-      for (const assessment of subjectAssessments) {
-        const result = assessment.results[0];
-        if (!result) continue;
-
-        // An absent result has marksObtained stored as 0 — that's not a
-        // real score, so it's excluded from the mark (stays null, dropped
-        // from the weighted average below) and flagged separately so the
-        // report card prints "AB" instead of a misleading 0%.
-        if (result.isAbsent) {
-          switch (assessment.examType) {
-            case ExamType.CAT: catAbsent = true; break;
-            case ExamType.MID: midAbsent = true; break;
-            case ExamType.EOT: eotAbsent = true; break;
-          }
-          continue;
-        }
-
-        // Convert to percentage — rounded to a whole number, report cards
-        // never display fractional marks.
-        const percentage = Math.round((result.marksObtained / assessment.totalMarks) * 100);
-
-        switch (assessment.examType) {
-          case ExamType.CAT:
-            catMark = percentage;
-            break;
-          case ExamType.MID:
-            midMark = percentage;
-            break;
-          case ExamType.EOT:
-            eotMark = percentage;
-            break;
-        }
-      }
-
-      // Calculate total mark (weighted average)
-      // CAT: 20%, MID: 30%, EOT: 50%
-      let totalMark = 0;
-      let weightSum = 0;
-
-      if (catMark !== null) {
-        totalMark += catMark * 0.2;
-        weightSum += 0.2;
-      }
-      if (midMark !== null) {
-        totalMark += midMark * 0.3;
-        weightSum += 0.3;
-      }
-      if (eotMark !== null) {
-        totalMark += eotMark * 0.5;
-        weightSum += 0.5;
-      }
-
-      // Normalize if not all exams completed, then round to a whole number
-      if (weightSum > 0) {
-        totalMark = Math.round(totalMark / weightSum);
-      }
-
-      // Calculate grade using correct grading scale — grade name takes precedence
-      // so Form classes always use the 9-point Senior scale even if their enum is GRADE_8/9
-      const gradeLevel = resolveECZLevel(classEntity.grade.level, classEntity.grade.name, classEntity.name);
-      const grade = calculateECZGrade(totalMark, gradeLevel);
-
-      subjectMarks.set(subjectId, {
-        catMark,
-        midMark,
-        eotMark,
-        catAbsent,
-        midAbsent,
-        eotAbsent,
-        totalMark,
-        grade,
-      });
+      subjectMarks.set(subjectId, computeSubjectMark(subjectAssessments, gradeLevel));
     }
 
     // Calculate overall total and average
