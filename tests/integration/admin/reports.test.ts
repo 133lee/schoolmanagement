@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { Role } from "@prisma/client";
+import { Role, AssessmentStatus } from "@prisma/client";
 import { GET as getClasses } from "@/app/api/admin/reports/classes/route";
 import { GET as getGrades } from "@/app/api/admin/reports/grades/route";
 import { GET as getPerformance } from "@/app/api/admin/reports/performance/route";
@@ -316,53 +316,83 @@ describe("admin/reports", () => {
       expect(status).toBe(400);
     });
 
-    it("excludes a student with no marks entered from both SAT and ABSENT, but counts an explicit AB", async () => {
-      const admin = await createTestUser({ role: Role.ADMIN });
+    /**
+     * The report is computed LIVE from COMPLETED assessment results (not from
+     * stored report cards), so fixtures enter marks the way teachers do:
+     * a COMPLETED assessment per subject + a result row per student.
+     */
+    async function setupGrade(level: "GRADE_8" | "GRADE_10" | "GRADE_12", subjectNames: string[]) {
       const academicYear = await createTestAcademicYear();
       const term = await createTestTerm(academicYear.id);
-      const grade = await createTestGrade({ level: "GRADE_10" });
+      const grade = await createTestGrade({ level });
       const testClass = await createTestClass(grade.id);
-      const subject = await createTestSubject({ name: "History" });
-
-      const studentWithMark = await createTestStudent({ firstName: "HasMark", gender: "MALE" });
-      const studentAbsent = await createTestStudent({ firstName: "MarkedAbsent", gender: "MALE" });
-      const studentNoData = await createTestStudent({ firstName: "NoDataYet", gender: "FEMALE" });
-      for (const s of [studentWithMark, studentAbsent, studentNoData]) {
-        await enrollTestStudent(s.id, testClass.id, academicYear.id);
+      const subjects = [];
+      for (const name of subjectNames) {
+        const subject = await createTestSubject({ name });
+        await createTestClassSubject(testClass.id, subject.id);
+        subjects.push(subject);
       }
+      const assessmentIds = new Map<string, string>();
+      // One COMPLETED CAT per subject, created lazily, out of 100 — so a
+      // raw mark is also the percentage.
+      const enterMark = async (studentId: string, subjectId: string, mark: number | "AB") => {
+        let assessmentId = assessmentIds.get(subjectId);
+        if (!assessmentId) {
+          assessmentId = (await createTestAssessment(subjectId, testClass.id, term.id)).id;
+          assessmentIds.set(subjectId, assessmentId);
+        }
+        await createTestAssessmentResult(
+          studentId,
+          assessmentId,
+          mark === "AB" ? 0 : mark,
+          { isAbsent: mark === "AB" }
+        );
+      };
+      const addStudent = async (firstName: string, gender: "MALE" | "FEMALE") => {
+        const student = await createTestStudent({ firstName, gender });
+        await enrollTestStudent(student.id, testClass.id, academicYear.id);
+        return student;
+      };
+      const fetchReport = () =>
+        callRoute<{
+          data: {
+            subjects: Array<{
+              subjectName: string;
+              entered: { total: number };
+              sat: { male: number; female: number; total: number };
+              absent: { total: number };
+              gradeCounts: Record<string, { total: number }>;
+              pct1to6: { total: number };
+              pct1to8: { total: number };
+            }>;
+            teachers: Array<{ subjectName: string; bestGrade: string; numberOfBestPupils: number }>;
+            overall: {
+              sat: { total: number };
+              schoolCertificate: { total: number };
+              gce: { total: number };
+              fail: { total: number };
+            };
+          };
+        }>(getGradePerformance, {
+          url: `/api/admin/reports/grade-performance?gradeId=${grade.id}&termId=${term.id}`,
+          token: adminToken,
+        });
+      return { academicYear, term, grade, testClass, subjects, enterMark, addStudent, fetchReport };
+    }
 
-      const rcWithMark = await createTestReportCard(
-        studentWithMark.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(rcWithMark.id, subject.id, {
-        catMark: 80, totalMark: 80, grade: "GRADE_2",
-      });
+    it("excludes a student with no marks entered from both SAT and ABSENT, but counts an explicit AB", async () => {
+      const { subjects: [history], enterMark, addStudent, fetchReport } = await setupGrade("GRADE_10", ["History"]);
 
-      const rcAbsent = await createTestReportCard(
-        studentAbsent.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(rcAbsent.id, subject.id, { catAbsent: true });
-
-      const rcNoData = await createTestReportCard(
-        studentNoData.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
+      const studentWithMark = await addStudent("HasMark", "MALE");
+      const studentAbsent = await addStudent("MarkedAbsent", "MALE");
       // Nothing entered at all — the History teacher hasn't marked this
-      // exam type yet. Must NOT be treated as an absence.
-      await createTestReportCardSubject(rcNoData.id, subject.id, {});
+      // student yet. Must NOT be treated as an absence.
+      await addStudent("NoDataYet", "FEMALE");
 
-      const { status, json } = await callRoute<{
-        data: {
-          subjects: Array<{
-            subjectName: string;
-            entered: { total: number };
-            sat: { total: number };
-            absent: { total: number };
-          }>;
-        };
-      }>(getGradePerformance, {
-        url: `/api/admin/reports/grade-performance?gradeId=${grade.id}&termId=${term.id}`,
-        token: adminToken,
-      });
+      await enterMark(studentWithMark.id, history.id, 80);
+      await enterMark(studentAbsent.id, history.id, "AB");
+
+      const { status, json } = await fetchReport();
 
       expect(status).toBe(200);
       const row = json.data.subjects.find((s) => s.subjectName === "History");
@@ -373,35 +403,112 @@ describe("admin/reports", () => {
       expect(row!.absent.total).toBe(1);
     });
 
-    it("merges Physics + Chemistry into one SCIENCE row when a student has a real mark in both (Grade 12 only)", async () => {
+    it("reflects marks entered/completed AFTER report cards were generated (stale report cards are ignored)", async () => {
+      // Regression: cards generated before teachers finished marking froze
+      // the report at zeros for most subjects, even though the marks were
+      // in the system.
       const admin = await createTestUser({ role: Role.ADMIN });
-      const academicYear = await createTestAcademicYear();
-      const term = await createTestTerm(academicYear.id);
-      const grade = await createTestGrade({ level: "GRADE_12" });
-      const testClass = await createTestClass(grade.id);
-      const physics = await createTestSubject({ name: "Physics" });
-      const chemistry = await createTestSubject({ name: "Chemistry" });
+      const { academicYear, term, testClass, subjects: [english], addStudent, fetchReport } =
+        await setupGrade("GRADE_10", ["English Language"]);
 
-      const student = await createTestStudent({ firstName: "BothSciences", gender: "MALE" });
-      await enrollTestStudent(student.id, testClass.id, academicYear.id);
+      const boy = await addStudent("Boy", "MALE");
+      const girl = await addStudent("Girl", "FEMALE");
 
-      const reportCard = await createTestReportCard(
-        student.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(reportCard.id, physics.id, {
-        catMark: 80, totalMark: 80, grade: "GRADE_2",
+      // Report cards generated "early" — no marks on them at all.
+      for (const s of [boy, girl]) {
+        const rc = await createTestReportCard(s.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id);
+        await createTestReportCardSubject(rc.id, english.id, {});
+      }
+
+      // Marks are entered afterwards, and the assessment only becomes
+      // COMPLETED later still.
+      const assessment = await createTestAssessment(english.id, testClass.id, term.id, {
+        status: AssessmentStatus.DRAFT,
       });
-      await createTestReportCardSubject(reportCard.id, chemistry.id, {
-        catMark: 60, totalMark: 60, grade: "GRADE_4",
+      await createTestAssessmentResult(boy.id, assessment.id, 72); // grade 2
+      await createTestAssessmentResult(girl.id, assessment.id, 30); // grade 9
+
+      // Still DRAFT → not an outcome yet.
+      let { json } = await fetchReport();
+      let row = json.data.subjects.find((s) => s.subjectName === "English Language")!;
+      expect(row.sat.total).toBe(0);
+
+      await prisma.assessment.update({
+        where: { id: assessment.id },
+        data: { status: AssessmentStatus.COMPLETED },
       });
 
-      const { status, json } = await callRoute<{ data: { subjects: Array<{ subjectName: string }> } }>(
-        getGradePerformance,
-        {
-          url: `/api/admin/reports/grade-performance?gradeId=${grade.id}&termId=${term.id}`,
-          token: adminToken,
-        }
-      );
+      ({ json } = await fetchReport());
+      row = json.data.subjects.find((s) => s.subjectName === "English Language")!;
+      expect(row.entered.total).toBe(2);
+      expect(row.sat).toEqual({ male: 1, female: 1, total: 2 });
+      expect(row.gradeCounts["2"].total).toBe(1);
+      expect(row.gradeCounts["9"].total).toBe(1);
+      expect(json.data.overall.sat.total).toBe(2);
+      expect(json.data.overall.gce.total).toBe(1);
+      expect(json.data.overall.fail.total).toBe(1);
+    });
+
+    it("uses the same CAT 20 / MID 30 / EOT 50 weighting as report card generation", async () => {
+      const { term, testClass, subjects: [maths], addStudent, fetchReport } =
+        await setupGrade("GRADE_10", ["Mathematics"]);
+      const student = await addStudent("Weighted", "MALE");
+
+      // CAT 100, MID 0, EOT 50 → 0.2*100 + 0.3*0 + 0.5*50 = 45 → grade 7.
+      for (const [examType, mark] of [["CAT", 100], ["MID", 0], ["EOT", 50]] as const) {
+        const a = await createTestAssessment(maths.id, testClass.id, term.id, { examType });
+        await createTestAssessmentResult(student.id, a.id, mark);
+      }
+
+      const { json } = await fetchReport();
+      const row = json.data.subjects.find((s) => s.subjectName === "Mathematics")!;
+      expect(row.gradeCounts["7"].total).toBe(1);
+    });
+
+    it("uses the Junior 5-point scale's own cut-offs for a non-Form Grade 8 class", async () => {
+      // Class "A" on Grade 8 → Junior scale (Distinction 1, Merit 2, Credit 3,
+      // Pass 4, Fail 9). Senior cut-offs would count the Pass-4 student as a
+      // credit and print Merit 2 as "DISTINCTION 2".
+      const { subjects: [geo], enterMark, addStudent, fetchReport } = await setupGrade("GRADE_8", ["Geography"]);
+      const merit = await addStudent("MeritPupil", "MALE");
+      const pass = await addStudent("PassPupil", "FEMALE");
+      await enterMark(merit.id, geo.id, 62); // Junior GRADE_2 (Merit)
+      await enterMark(pass.id, geo.id, 45); // Junior GRADE_4 (Pass)
+
+      const { status, json } = await fetchReport();
+
+      expect(status).toBe(200);
+      const row = json.data.subjects.find((s) => s.subjectName === "Geography")!;
+      expect(row.gradeCounts["2"].total).toBe(1);
+      expect(row.gradeCounts["4"].total).toBe(1);
+      expect(row.pct1to6.total).toBe(50); // quality: only the Merit is credit-or-better
+      expect(row.pct1to8.total).toBe(100); // quantity: both passed
+      const teacherRow = json.data.teachers.find((t) => t.subjectName === "Geography")!;
+      expect(teacherRow.bestGrade).toBe("MERIT 2");
+      expect(teacherRow.numberOfBestPupils).toBe(1);
+    });
+
+    it("does NOT merge Physics + Chemistry outside Grade 12", async () => {
+      const { subjects: [physics, chemistry], enterMark, addStudent, fetchReport } =
+        await setupGrade("GRADE_10", ["Physics", "Chemistry"]);
+      const student = await addStudent("BothSciencesG10", "MALE");
+      await enterMark(student.id, physics.id, 80);
+      await enterMark(student.id, chemistry.id, 60);
+
+      const { json } = await fetchReport();
+      const subjectNames = json.data.subjects.map((s) => s.subjectName);
+      expect(subjectNames).toEqual(expect.arrayContaining(["Physics", "Chemistry"]));
+      expect(subjectNames).not.toContain("SCIENCE");
+    });
+
+    it("merges Physics + Chemistry into one SCIENCE row when a student has a real mark in both (Grade 12 only)", async () => {
+      const { subjects: [physics, chemistry], enterMark, addStudent, fetchReport } =
+        await setupGrade("GRADE_12", ["Physics", "Chemistry"]);
+      const student = await addStudent("BothSciences", "MALE");
+      await enterMark(student.id, physics.id, 80);
+      await enterMark(student.id, chemistry.id, 60);
+
+      const { status, json } = await fetchReport();
 
       expect(status).toBe(200);
       const subjectNames = json.data.subjects.map((s) => s.subjectName);
@@ -411,33 +518,13 @@ describe("admin/reports", () => {
     });
 
     it("does NOT merge when only one of Physics/Chemistry has a real mark — it stands alone", async () => {
-      const admin = await createTestUser({ role: Role.ADMIN });
-      const academicYear = await createTestAcademicYear();
-      const term = await createTestTerm(academicYear.id);
-      const grade = await createTestGrade({ level: "GRADE_12" });
-      const testClass = await createTestClass(grade.id);
-      const physics = await createTestSubject({ name: "Physics" });
-      const chemistry = await createTestSubject({ name: "Chemistry" });
-
-      const student = await createTestStudent({ firstName: "PhysicsOnly", gender: "MALE" });
-      await enrollTestStudent(student.id, testClass.id, academicYear.id);
-
-      const reportCard = await createTestReportCard(
-        student.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(reportCard.id, physics.id, {
-        catMark: 80, totalMark: 80, grade: "GRADE_2",
-      });
+      const { subjects: [physics], enterMark, addStudent, fetchReport } =
+        await setupGrade("GRADE_12", ["Physics", "Chemistry"]);
+      const student = await addStudent("PhysicsOnly", "MALE");
+      await enterMark(student.id, physics.id, 80);
       // Chemistry teacher hasn't entered anything for this student yet.
-      await createTestReportCardSubject(reportCard.id, chemistry.id, {});
 
-      const { status, json } = await callRoute<{ data: { subjects: Array<{ subjectName: string }> } }>(
-        getGradePerformance,
-        {
-          url: `/api/admin/reports/grade-performance?gradeId=${grade.id}&termId=${term.id}`,
-          token: adminToken,
-        }
-      );
+      const { status, json } = await fetchReport();
 
       expect(status).toBe(200);
       const subjectNames = json.data.subjects.map((s) => s.subjectName);
@@ -446,65 +533,31 @@ describe("admin/reports", () => {
     });
 
     it("classifies School Certificate / GCE / Fail per the official ECZ rule (English required, no Maths requirement)", async () => {
-      const admin = await createTestUser({ role: Role.ADMIN });
-      const academicYear = await createTestAcademicYear();
-      const term = await createTestTerm(academicYear.id);
-      const grade = await createTestGrade({ level: "GRADE_12" });
-      const testClass = await createTestClass(grade.id);
-      const english = await createTestSubject({ name: "English Language" });
-      const others = await Promise.all(
-        Array.from({ length: 5 }, (_, i) => createTestSubject({ name: `Elective ${i}` }))
-      );
+      const { subjects, enterMark, addStudent, fetchReport } = await setupGrade("GRADE_12", [
+        "English Language",
+        ...Array.from({ length: 5 }, (_, i) => `Elective ${i}`),
+      ]);
+      const [english, ...others] = subjects;
 
       // School Certificate, route "6 passes including English + >=1 credit":
-      // English at grade 4 (a credit) + five subjects at grade 7 (a pass,
-      // not a credit) = 6 passes, 1 credit, English passed.
-      const scStudent = await createTestStudent({ firstName: "CertStudent", gender: "MALE" });
-      await enrollTestStudent(scStudent.id, testClass.id, academicYear.id);
-      const scCard = await createTestReportCard(
-        scStudent.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(scCard.id, english.id, { catMark: 60, totalMark: 60, grade: "GRADE_4" });
-      for (const s of others) {
-        await createTestReportCardSubject(scCard.id, s.id, { catMark: 47, totalMark: 47, grade: "GRADE_7" });
-      }
+      // English at grade 4 (60%, a credit) + five subjects at grade 7 (47%,
+      // a pass, not a credit) = 6 passes, 1 credit, English passed.
+      const scStudent = await addStudent("CertStudent", "MALE");
+      await enterMark(scStudent.id, english.id, 60);
+      for (const s of others) await enterMark(scStudent.id, s.id, 47);
 
-      // GCE: only English + 1 elective pass (2 passes total), 0 credits —
-      // meets neither School Certificate route, but has at least 1 pass.
-      const gceStudent = await createTestStudent({ firstName: "GceStudent", gender: "FEMALE" });
-      await enrollTestStudent(gceStudent.id, testClass.id, academicYear.id);
-      const gceCard = await createTestReportCard(
-        gceStudent.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(gceCard.id, english.id, { catMark: 47, totalMark: 47, grade: "GRADE_7" });
-      await createTestReportCardSubject(gceCard.id, others[0].id, { catMark: 47, totalMark: 47, grade: "GRADE_7" });
-      for (const s of others.slice(1)) {
-        await createTestReportCardSubject(gceCard.id, s.id, { catMark: 10, totalMark: 10, grade: "GRADE_9" });
-      }
+      // GCE: only English + 1 elective pass (2 passes total), 0 credits.
+      const gceStudent = await addStudent("GceStudent", "FEMALE");
+      await enterMark(gceStudent.id, english.id, 47);
+      await enterMark(gceStudent.id, others[0].id, 47);
+      for (const s of others.slice(1)) await enterMark(gceStudent.id, s.id, 10);
 
-      // Fail: grade 9 (Unsatisfactory) in every subject, including English.
-      const failStudent = await createTestStudent({ firstName: "FailStudent", gender: "MALE" });
-      await enrollTestStudent(failStudent.id, testClass.id, academicYear.id);
-      const failCard = await createTestReportCard(
-        failStudent.id, testClass.id, term.id, academicYear.id, admin.teacherProfile!.id
-      );
-      await createTestReportCardSubject(failCard.id, english.id, { catMark: 10, totalMark: 10, grade: "GRADE_9" });
-      for (const s of others) {
-        await createTestReportCardSubject(failCard.id, s.id, { catMark: 10, totalMark: 10, grade: "GRADE_9" });
-      }
+      // Fail: grade 9 in every subject, including English.
+      const failStudent = await addStudent("FailStudent", "MALE");
+      await enterMark(failStudent.id, english.id, 10);
+      for (const s of others) await enterMark(failStudent.id, s.id, 10);
 
-      const { status, json } = await callRoute<{
-        data: {
-          overall: {
-            schoolCertificate: { total: number };
-            gce: { total: number };
-            fail: { total: number };
-          };
-        };
-      }>(getGradePerformance, {
-        url: `/api/admin/reports/grade-performance?gradeId=${grade.id}&termId=${term.id}`,
-        token: adminToken,
-      });
+      const { status, json } = await fetchReport();
 
       expect(status).toBe(200);
       expect(json.data.overall.schoolCertificate.total).toBe(1);
