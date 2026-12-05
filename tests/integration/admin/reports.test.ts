@@ -321,7 +321,7 @@ describe("admin/reports", () => {
      * stored report cards), so fixtures enter marks the way teachers do:
      * a COMPLETED assessment per subject + a result row per student.
      */
-    async function setupGrade(level: "GRADE_10" | "GRADE_12", subjectNames: string[]) {
+    async function setupGrade(level: "GRADE_8" | "GRADE_10" | "GRADE_12", subjectNames: string[]) {
       const academicYear = await createTestAcademicYear();
       const term = await createTestTerm(academicYear.id);
       const grade = await createTestGrade({ level });
@@ -362,7 +362,10 @@ describe("admin/reports", () => {
               sat: { male: number; female: number; total: number };
               absent: { total: number };
               gradeCounts: Record<string, { total: number }>;
+              pct1to6: { total: number };
+              pct1to8: { total: number };
             }>;
+            teachers: Array<{ subjectName: string; bestGrade: string; numberOfBestPupils: number }>;
             overall: {
               sat: { total: number };
               schoolCertificate: { total: number };
@@ -460,6 +463,42 @@ describe("admin/reports", () => {
       const { json } = await fetchReport();
       const row = json.data.subjects.find((s) => s.subjectName === "Mathematics")!;
       expect(row.gradeCounts["7"].total).toBe(1);
+    });
+
+    it("uses the Junior 5-point scale's own cut-offs for a non-Form Grade 8 class", async () => {
+      // Class "A" on Grade 8 → Junior scale (Distinction 1, Merit 2, Credit 3,
+      // Pass 4, Fail 9). Senior cut-offs would count the Pass-4 student as a
+      // credit and print Merit 2 as "DISTINCTION 2".
+      const { subjects: [geo], enterMark, addStudent, fetchReport } = await setupGrade("GRADE_8", ["Geography"]);
+      const merit = await addStudent("MeritPupil", "MALE");
+      const pass = await addStudent("PassPupil", "FEMALE");
+      await enterMark(merit.id, geo.id, 62); // Junior GRADE_2 (Merit)
+      await enterMark(pass.id, geo.id, 45); // Junior GRADE_4 (Pass)
+
+      const { status, json } = await fetchReport();
+
+      expect(status).toBe(200);
+      const row = json.data.subjects.find((s) => s.subjectName === "Geography")!;
+      expect(row.gradeCounts["2"].total).toBe(1);
+      expect(row.gradeCounts["4"].total).toBe(1);
+      expect(row.pct1to6.total).toBe(50); // quality: only the Merit is credit-or-better
+      expect(row.pct1to8.total).toBe(100); // quantity: both passed
+      const teacherRow = json.data.teachers.find((t) => t.subjectName === "Geography")!;
+      expect(teacherRow.bestGrade).toBe("MERIT 2");
+      expect(teacherRow.numberOfBestPupils).toBe(1);
+    });
+
+    it("does NOT merge Physics + Chemistry outside Grade 12", async () => {
+      const { subjects: [physics, chemistry], enterMark, addStudent, fetchReport } =
+        await setupGrade("GRADE_10", ["Physics", "Chemistry"]);
+      const student = await addStudent("BothSciencesG10", "MALE");
+      await enterMark(student.id, physics.id, 80);
+      await enterMark(student.id, chemistry.id, 60);
+
+      const { json } = await fetchReport();
+      const subjectNames = json.data.subjects.map((s) => s.subjectName);
+      expect(subjectNames).toEqual(expect.arrayContaining(["Physics", "Chemistry"]));
+      expect(subjectNames).not.toContain("SCIENCE");
     });
 
     it("merges Physics + Chemistry into one SCIENCE row when a student has a real mark in both (Grade 12 only)", async () => {

@@ -1,4 +1,4 @@
-import { getGradeInfo } from "@/lib/grading/ecz-grading-system";
+import { getGradeInfo, type GradeLevel } from "@/lib/grading/ecz-grading-system";
 import { ECZGrade } from "@/types/prisma-enums";
 import {
   isPhysicsSubjectName,
@@ -52,17 +52,28 @@ export function applyScienceMerge(subjects: MergeableSubjectRow[]): MergeableSub
   return [...subjects.filter((s) => s !== physics && s !== chemistry), scienceRow];
 }
 
-// Grade bands 1-6 are "credit or better" (quality), 1-8 is the full pass
-// range (quantity) — grade 9 is the only failing band. This mirrors the
-// SENIOR_GRADING scale in lib/grading/ecz-grading-system.ts, where symbol
-// and ECZGrade band number are the same 1-9 value.
-const CREDIT_BAND_MAX = 6;
-const PASS_BAND_MAX = 8;
 const GRADE_BANDS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
-// "Best Grade" / "Best Performing Pupils" only recognise the top tier —
-// Distinction 1/2 and Merit 3/4. A subject where nobody reached at least
-// Merit 4 has no "best" to show.
-const BEST_GRADE_MAX_BAND = 4;
+
+/**
+ * Band cut-offs per ECZ scale, taken from that scale's own descriptors in
+ * lib/grading/ecz-grading-system.ts (band 9 always fails):
+ * - creditMax: last "credit or better" band → "1-6%" / TOTAL QUALITY
+ * - passMax:   last passing band            → "1-8%" / TOTAL QUANTITY
+ * - bestMax:   last band worth naming in "Best Grade" / "Best Performing
+ *              Pupils" (Distinction + Merit only)
+ *
+ * SENIOR (9-point): Distinction 1-2, Merit 3-4, Credit 5-6, Satisfactory 7-8.
+ * JUNIOR (5-point, non-Form Grade 8/9): Distinction 1, Merit 2, Credit 3,
+ *   Pass 4 — using the Senior cut-offs here would count every junior pass
+ *   as a credit and print Merit 2 as "Distinction 2".
+ * PRIMARY: no credit tier in the scale (Excellent..Pass), so quality equals
+ *   quantity; Excellent/Very Good count as "best".
+ */
+const BAND_CUTOFFS: Record<GradeLevel, { creditMax: number; passMax: number; bestMax: number }> = {
+  SENIOR: { creditMax: 6, passMax: 8, bestMax: 4 },
+  JUNIOR: { creditMax: 3, passMax: 4, bestMax: 2 },
+  PRIMARY: { creditMax: 5, passMax: 5, bestMax: 2 },
+};
 
 function gradeBandNumber(grade: string): number {
   return parseInt(grade.replace("GRADE_", ""), 10);
@@ -148,8 +159,16 @@ interface SubjectAgg {
  */
 export function buildGradePerformanceRows(
   students: StudentSubjectsInput[],
-  options: { mergeScience: boolean; teacherNamesBySubjectId: Map<string, string[]> }
+  options: {
+    mergeScience: boolean;
+    teacherNamesBySubjectId: Map<string, string[]>;
+    /** ECZ scale the grade is marked on (see resolveECZLevel). Defaults to SENIOR. */
+    gradeLevel?: GradeLevel;
+  }
 ): GradePerformanceRows {
+  const gradeLevel = options.gradeLevel ?? "SENIOR";
+  const { creditMax: CREDIT_BAND_MAX, passMax: PASS_BAND_MAX, bestMax: BEST_GRADE_MAX_BAND } =
+    BAND_CUTOFFS[gradeLevel];
   const subjectAggs = new Map<string, SubjectAgg>();
 
   const overall: OverallPerformanceRow = {
@@ -216,7 +235,8 @@ export function buildGradePerformanceRows(
         bump(agg.gradeCounts[band], gender);
         agg.namesByBand[band].push(student.fullName);
 
-        // "Pass" = grade 1-8 (only band 9 fails); "credit" = grade 1-6.
+        // "Pass" = any band up to PASS_BAND_MAX (band 9 always fails);
+        // "credit" = up to CREDIT_BAND_MAX, a stricter subset of pass.
         if (band <= PASS_BAND_MAX) {
           passCount++;
           if (rcs.subject.name.toLowerCase().includes("english")) {
@@ -237,7 +257,7 @@ export function buildGradePerformanceRows(
     bump(overall.sat, gender);
 
     // Official ECZ School Certificate award conditions (one sitting): pass
-    // (1-8) in at least 6 subjects including English with credit (1-6) in
+    // in at least 6 subjects including English with credit in
     // at least 1; OR pass in at least 5 including English with credit in at
     // least 2. At least one pass otherwise → Statement of Results (GCE);
     // zero passes → fail.
@@ -294,7 +314,7 @@ export function buildGradePerformanceRows(
       (b) => agg.gradeCounts[b].total > 0
     );
     const bestGrade = bestBand
-      ? getGradeInfo(`GRADE_${bestBand}` as ECZGrade, "SENIOR")?.displayName.toUpperCase() ??
+      ? getGradeInfo(`GRADE_${bestBand}` as ECZGrade, gradeLevel)?.displayName.toUpperCase() ??
         String(bestBand)
       : "-";
     const bestPupilNames = bestBand ? agg.namesByBand[bestBand] : [];

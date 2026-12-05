@@ -126,6 +126,7 @@ export class GradePerformanceReportService {
     const rows = buildGradePerformanceRows(students, {
       mergeScience: grade.level === "GRADE_12",
       teacherNamesBySubjectId,
+      gradeLevel,
     });
 
     logger.info("Grade performance report generated", {
